@@ -61,6 +61,7 @@ pub fn info(s: Status) -> StatusInfo {
 		Status::Confirmed => ("✓", "完成"),
 		Status::Failed => ("✗", "失败"),
 		Status::Idle => (" ", "空闲"),
+		Status::Pinned => ("📌", "已钉住"),
 	};
 	StatusInfo { icon, label }
 }

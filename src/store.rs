@@ -264,6 +264,34 @@ pub fn save_titles(titles: &Titles) -> Result<(), String> {
 	write_json_atomic(&titles_file(), &TitlesFile { titles: titles.clone() })
 }
 
+// 钉住的会话：{sessionId: 钉住时间 ISO 字符串}。只存在 HeyClaude 自己的配置目录里
+pub type Pins = BTreeMap<String, String>;
+
+#[derive(Serialize, Deserialize, Default)]
+struct PinsFile {
+	#[serde(default)]
+	pinned: Pins,
+}
+
+fn pins_file() -> PathBuf {
+	config_dir().join("pins.json")
+}
+
+pub fn load_pins() -> Result<Pins, String> {
+	let file = pins_file();
+	match fs::read_to_string(&file) {
+		Ok(text) => serde_json::from_str::<PinsFile>(&text)
+			.map(|p| p.pinned)
+			.map_err(|e| format!("无法读取 {}: {e}", file.display())),
+		Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Pins::new()),
+		Err(e) => Err(format!("无法读取 {}: {e}", file.display())),
+	}
+}
+
+pub fn save_pins(pins: &Pins) -> Result<(), String> {
+	write_json_atomic(&pins_file(), &PinsFile { pinned: pins.clone() })
+}
+
 pub fn now_iso() -> String {
 	chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }

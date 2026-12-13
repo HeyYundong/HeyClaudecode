@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use crate::store::Confirmed;
+use crate::store::{Confirmed, Pins};
 
 // `claude agents --json --all` 里的一个会话，只取用得到的字段
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -143,6 +143,8 @@ pub enum Status {
 	Confirmed,
 	Failed,
 	Idle,
+	// 不是状态，是任务列表最上面的「已钉住」这一组；classify 不会返回它
+	Pinned,
 }
 
 // 五种状态，按这个顺序显示
@@ -202,7 +204,7 @@ impl Counts {
 			Status::Pending => self.pending,
 			Status::Confirmed => self.confirmed,
 			Status::Failed => self.failed,
-			Status::Idle => 0,
+			Status::Idle | Status::Pinned => 0,
 		}
 	}
 
@@ -213,7 +215,7 @@ impl Counts {
 			Status::Pending => self.pending += 1,
 			Status::Confirmed => self.confirmed += 1,
 			Status::Failed => self.failed += 1,
-			Status::Idle => {}
+			Status::Idle | Status::Pinned => {}
 		}
 	}
 
@@ -248,14 +250,17 @@ pub fn reactivated(sessions: &[Session], confirmed: &Confirmed) -> Vec<String> {
 		.collect()
 }
 
-// 按状态分组的会话；完成的按确认时间倒序，其余按开始时间倒序
+// 按状态分组的会话；完成的按确认时间倒序，其余按开始时间倒序。
+// 钉住的任务不在它的状态组里，单独放在 pinned（最近钉住的在前），real 记着它们实际的状态
 #[derive(Debug, Default, Clone)]
 pub struct Groups {
+	pub pinned: Vec<Session>,
 	pub working: Vec<Session>,
 	pub blocked: Vec<Session>,
 	pub pending: Vec<Session>,
 	pub confirmed: Vec<Session>,
 	pub failed: Vec<Session>,
+	real: HashMap<String, Status>,
 }
 
 impl Groups {
@@ -266,7 +271,16 @@ impl Groups {
 			Status::Pending => &self.pending,
 			Status::Confirmed => &self.confirmed,
 			Status::Failed => &self.failed,
+			Status::Pinned => &self.pinned,
 			Status::Idle => &[],
+		}
+	}
+
+	// 会话实际的状态：钉住的看 real，其余就是它所在的组
+	pub fn status_of(&self, s: &Session, group: Status) -> Status {
+		match group {
+			Status::Pinned => self.real.get(&s.session_id).copied().unwrap_or(Status::Pending),
+			g => g,
 		}
 	}
 
@@ -277,28 +291,41 @@ impl Groups {
 			Status::Pending => Some(&mut self.pending),
 			Status::Confirmed => Some(&mut self.confirmed),
 			Status::Failed => Some(&mut self.failed),
+			Status::Pinned => Some(&mut self.pinned),
 			Status::Idle => None,
 		}
 	}
 
+	// 各状态的数量，钉住的按实际状态算进去
 	pub fn counts(&self) -> Counts {
-		Counts {
+		let mut counts = Counts {
 			working: self.working.len(),
 			blocked: self.blocked.len(),
 			pending: self.pending.len(),
 			confirmed: self.confirmed.len(),
 			failed: self.failed.len(),
+		};
+		for status in self.real.values() {
+			counts.bump(*status);
 		}
+		counts
 	}
 }
 
-pub fn group_sessions(sessions: &[Session], project_path: &str, confirmed: &Confirmed) -> Groups {
+pub fn group_sessions(sessions: &[Session], project_path: &str, confirmed: &Confirmed, pins: &Pins) -> Groups {
 	let mut groups = Groups::default();
 	for s in sessions.iter().filter(|s| is_under(s.cwd(), project_path)) {
-		if let Some(g) = groups.get_mut(classify(s, confirmed)) {
+		let status = classify(s, confirmed);
+		// 空闲的交互会话不显示，钉住了也一样
+		if status != Status::Idle && pins.contains_key(&s.session_id) {
+			groups.real.insert(s.session_id.clone(), status);
+			groups.pinned.push(s.clone());
+		} else if let Some(g) = groups.get_mut(status) {
 			g.push(s.clone());
 		}
 	}
+	let pinned_at = |s: &Session| pins.get(&s.session_id).cloned().unwrap_or_default();
+	groups.pinned.sort_by(|a, b| pinned_at(b).cmp(&pinned_at(a)));
 	let newest = |a: &Session, b: &Session| b.started().total_cmp(&a.started());
 	for s in [Status::Working, Status::Blocked, Status::Pending, Status::Failed] {
 		groups.get_mut(s).unwrap().sort_by(newest);
@@ -404,10 +431,35 @@ mod tests {
 			bg("z", "/p/sub", "done", 2.0),
 			bg("other", "/q", "done", 3.0),
 		];
-		let g = group_sessions(&sessions, "/p", &confirmed);
+		let g = group_sessions(&sessions, "/p", &confirmed, &Pins::new());
 		assert_eq!(g.pending.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["new", "old"]);
 		assert_eq!(g.confirmed.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["z", "y", "x"]);
 		assert_eq!(stats_for(&sessions, "/p", &confirmed).confirmed, 3);
+	}
+
+	#[test]
+	fn pinned_sessions_leave_their_group() {
+		let mut confirmed = Confirmed::new();
+		confirmed.insert("c-full".into(), "t".into());
+		let mut pins = Pins::new();
+		pins.insert("a-full".into(), "2026-01-01T00:00:00Z".into());
+		pins.insert("c-full".into(), "2026-01-02T00:00:00Z".into());
+		pins.insert("gone".into(), "2026-01-03T00:00:00Z".into());
+		let sessions = vec![
+			bg("a", "/p", "working", 1.0),
+			bg("b", "/p", "done", 2.0),
+			bg("c", "/p", "done", 3.0),
+		];
+		let g = group_sessions(&sessions, "/p", &confirmed, &pins);
+		// 最近钉住的在前，不在原来的组里
+		assert_eq!(g.pinned.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["c", "a"]);
+		assert!(g.working.is_empty() && g.confirmed.is_empty());
+		assert_eq!(g.pending.len(), 1);
+		assert_eq!(g.status_of(&g.pinned[0], Status::Pinned), Status::Confirmed);
+		assert_eq!(g.status_of(&g.pinned[1], Status::Pinned), Status::Working);
+		// 数量按实际状态算
+		let c = g.counts();
+		assert_eq!((c.working, c.pending, c.confirmed), (1, 1, 1));
 	}
 
 	#[test]

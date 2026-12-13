@@ -118,6 +118,7 @@ hcc --tabs      # 一个界面里用标签切换项目和状态
 | `c` | 确认选中的待确认任务，它变成完成；在完成的任务上按则取消确认 |
 | `C` | 确认这个项目下全部待确认任务（会先问 y/N） |
 | `u` | 撤销最近一次确认，可以连续撤销 |
+| `p` | 钉住 / 取消钉住选中的任务。钉住的任务放在列表最上面的「📌 已钉住」组里，最近钉住的在前，行首仍是它实际状态的图标；这一组不折叠，确认完成后也还在。`--tabs` 布局里它们显示在每个标签的最上面，名字前标 📌 |
 | `e` | 改标题：名字原地变成输入框，`Enter` 保存，`Ctrl+Z` / `Esc` 放弃。清空后保存就恢复 Claude Code 给的名字。只改 HeyClaude 里显示的名字 |
 | `n` | 新任务：输入要做的事，在项目目录里用 `claude --bg` 启动。`←` `→` 移动光标，`Home` `End`（`Ctrl+A` `Ctrl+E`）到行首行尾，太长会自动折行 |
 | `←` `→` | 切换项目（仅 `--tabs`） |
@@ -184,6 +185,16 @@ hcc --model opus --effort high
 }
 ```
 
+钉住的任务保存在同一目录的 `pins.json`，按会话 ID 记下钉住的时间：
+
+```json
+{
+  "pinned": {
+    "8c51dde5-8354-4d37-99e3-991c1e2da9ba": "2026-12-13T03:40:00.000Z"
+  }
+}
+```
+
 ## 代码结构
 
 Rust 写的，界面用 [ratatui](https://ratatui.rs)。`cargo test` 跑单元测试。
@@ -195,5 +206,5 @@ Rust 写的，界面用 [ratatui](https://ratatui.rs)。`cargo test` 跑单元�
 - `src/worker.rs`：后台线程：调用 `claude agents` 刷新、监听任务状态文件、用 `claude --bg` 启动新任务
 - `src/sessions.rs`：解析 `claude agents --json`，给会话归类、分组并按项目统计
 - `src/transcripts.rs`：读对话记录末尾，判断确认之后有没有新对话
-- `src/store.rs`：projects.json、reviews.json 和 titles.json 的读写、校验、排序，路径 Tab 补全
+- `src/store.rs`：projects.json、reviews.json、titles.json 和 pins.json 的读写、校验、排序，路径 Tab 补全
 - `src/text.rs`：显示宽度、截断、时间格式、五种状态的图标和名字

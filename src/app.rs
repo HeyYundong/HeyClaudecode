@@ -12,7 +12,7 @@ use ratatui::widgets::Paragraph;
 use crate::input::Input;
 use crate::model::{self, Choice};
 use crate::sessions::{Counts, Groups, STATUS_ORDER, Session, Status, group_sessions, reactivated, stats_for, suggest_paths};
-use crate::store::{self, Confirmed, Project, Titles};
+use crate::store::{self, Confirmed, Pins, Project, Titles};
 use crate::text::{self, fit, info, name_column, pad_start, relative_time, truncate, where_in, width, with_suffix};
 use crate::worker::{self, Msg};
 
@@ -117,6 +117,7 @@ pub struct App {
 	back_at: Option<Instant>,
 	confirmed: Confirmed,
 	titles: Titles,
+	pins: Pins,
 	view: View,
 	digits: String,
 	digit_due: Option<Instant>,
@@ -148,6 +149,7 @@ fn status_style(s: Status) -> Style {
 		Status::Pending => Style::default().fg(Color::Cyan),
 		Status::Failed => Style::default().fg(Color::Red),
 		Status::Confirmed | Status::Idle => dim(),
+		Status::Pinned => Style::default().add_modifier(Modifier::BOLD),
 	}
 }
 
@@ -293,6 +295,10 @@ fn session_help(layout: Layout, chat: bool) -> Vec<HelpSection> {
 			("c", "确认待确认的任务，它变成完成；在完成的任务上按则取消确认".into()),
 			("C", "确认这个项目下全部待确认任务".into()),
 			("u", "撤销最近一次确认".into()),
+			(
+				"p",
+				"钉住 / 取消钉住：钉住的任务放在最上面的「已钉住」里，不折叠，确认完成后也还在".into(),
+			),
 			("e", "改标题：Enter 保存，清空后保存恢复原名（只改 HeyClaude 里显示的名字）".into()),
 			(
 				"n",
@@ -317,10 +323,11 @@ fn session_help(layout: Layout, chat: bool) -> Vec<HelpSection> {
 	sections
 }
 
-fn session_keys(layout: Layout, chat: bool) -> [(&'static str, &'static str); 6] {
+fn session_keys(layout: Layout, chat: bool) -> [(&'static str, &'static str); 7] {
 	[
 		("Enter", "打开"),
 		("c", "确认"),
+		("p", "钉住"),
 		("e", "改名"),
 		("n", if chat { "新对话" } else { "新任务" }),
 		("Ctrl+Z", if layout == Layout::Tabs { "项目列表" } else { "返回" }),
@@ -348,7 +355,8 @@ fn items<'a>(groups: &'a Groups, visible: &[Status], expanded: &HashSet<Status>)
 	let mut items = Vec::new();
 	for &g in visible {
 		let all = groups.get(g);
-		let foldable = all.len() > RECENT;
+		// 钉住的就是要一直看得见的，不折叠
+		let foldable = g != Status::Pinned && all.len() > RECENT;
 		let open = expanded.contains(&g);
 		let shown = if foldable && !open { &all[..RECENT] } else { all };
 		items.extend(shown.iter().map(|s| Item::Session(s, g)));
@@ -361,6 +369,17 @@ fn items<'a>(groups: &'a Groups, visible: &[Status], expanded: &HashSet<Status>)
 		}
 	}
 	items
+}
+
+// 任务列表里显示哪些组：钉住的总在最上面；tabs 布局下面只有当前标签这一组
+fn visible_groups(layout: Layout, tab: Status) -> Vec<Status> {
+	let mut groups = vec![Status::Pinned];
+	if layout == Layout::Tabs {
+		groups.push(tab);
+	} else {
+		groups.extend(STATUS_ORDER);
+	}
+	groups
 }
 
 // 光标保持在可见窗口内：返回窗口的起点
@@ -377,6 +396,10 @@ impl App {
 		let titles = store::load_titles().unwrap_or_else(|e| {
 			message = Some((e, Color::Red));
 			Titles::new()
+		});
+		let pins = store::load_pins().unwrap_or_else(|e| {
+			message = Some((e, Color::Red));
+			Pins::new()
 		});
 		// 「对话」总在列表里，tabs 布局总能直接进任务视图；有项目时先停在第一个项目上
 		let (screen, cursor) = match layout {
@@ -399,6 +422,7 @@ impl App {
 			back_at: None,
 			confirmed,
 			titles,
+			pins,
 			view: View::default(),
 			digits: String::new(),
 			digit_due: None,
@@ -490,6 +514,26 @@ impl App {
 	fn apply_titles(&mut self) {
 		for s in self.sessions.iter_mut().flatten() {
 			s.title = self.titles.get(&s.session_id).cloned();
+		}
+	}
+
+	// 钉住或取消钉住。钉住后光标跟着它到最上面，取消后跟着它回到原来的组
+	fn toggle_pin(&mut self, id: &str, name: &str) {
+		let mut next = self.pins.clone();
+		let pinned = next.remove(id).is_none();
+		if pinned {
+			next.insert(id.to_string(), store::now_iso());
+		}
+		if let Err(e) = store::save_pins(&next) {
+			return self.set_message(format!("保存钉住记录失败：{e}"), Color::Red);
+		}
+		self.pins = next;
+		self.view.restore_id = Some(id.to_string());
+		self.restore_cursor();
+		if pinned {
+			self.set_message(format!("已钉住 {name}，再按 p 取消"), Color::Green);
+		} else {
+			self.set_message(format!("已取消钉住 {name}"), Color::Green);
 		}
 	}
 
@@ -677,7 +721,12 @@ impl App {
 
 	fn groups(&self) -> Option<Groups> {
 		let project = self.current()?;
-		Some(group_sessions(self.sessions.as_deref()?, &project.path, &self.confirmed))
+		Some(group_sessions(
+			self.sessions.as_deref()?,
+			&project.path,
+			&self.confirmed,
+			&self.pins,
+		))
 	}
 
 	fn tab(&self, groups: &Groups) -> Status {
@@ -688,11 +737,7 @@ impl App {
 		// 只返回会话 ID 和分组，避免借用 groups
 		let groups = self.groups()?;
 		let tab = self.tab(&groups);
-		let visible: Vec<Status> = if self.layout == Layout::Tabs {
-			vec![tab]
-		} else {
-			STATUS_ORDER.to_vec()
-		};
+		let visible = visible_groups(self.layout, tab);
 		let list = items(&groups, &visible, &self.view.expanded)
 			.iter()
 			.map(|it| match it {
@@ -1088,6 +1133,8 @@ impl App {
 				self.set_message("先按 Enter 展开，再选中要确认的任务", Color::Yellow);
 			} else if ch == Some('e') {
 				self.set_message("先按 Enter 展开，再选中要改标题的任务", Color::Yellow);
+			} else if ch == Some('p') {
+				self.set_message("先按 Enter 展开，再选中要钉住的任务", Color::Yellow);
 			}
 			return;
 		}
@@ -1095,6 +1142,9 @@ impl App {
 			return;
 		};
 		let name = session.short_name().to_string();
+		if ch == Some('p') {
+			return self.toggle_pin(&id, &name);
+		}
 		if ch == Some('e') {
 			let mut input = Input::default();
 			input.insert(&name);
@@ -1109,7 +1159,8 @@ impl App {
 			return;
 		}
 		if ch == Some('c') {
-			match group {
+			// 钉住的任务按它实际的状态处理
+			match groups.status_of(&session, group) {
 				Status::Pending => self.confirm(vec![id], format!("已确认 {name}")),
 				Status::Confirmed => {
 					let next = store::without_confirmed(&self.confirmed, &[id]);
@@ -1430,7 +1481,8 @@ impl App {
 
 	// 默认布局：按状态分组，组之间空一行
 	fn grouped_body(&self, groups: &Groups, columns: usize, rows: usize, inner: usize) -> Vec<Line<'static>> {
-		let list = items(groups, &STATUS_ORDER, &self.view.expanded);
+		let order = visible_groups(Layout::Grouped, Status::Working);
+		let list = items(groups, &order, &self.view.expanded);
 		let cursor = self.view.cursor.min(list.len().saturating_sub(1));
 		let names: Vec<String> = list
 			.iter()
@@ -1443,14 +1495,14 @@ impl App {
 			})
 			.collect();
 		let name_width = name_column(names.iter().map(String::as_str), columns.saturating_sub(4));
-		let tag_width = if groups.failed.is_empty() { 0 } else { TAG_WIDTH };
+		let tag_width = if groups.counts().failed == 0 { 0 } else { TAG_WIDTH };
 		let num_width = groups.counts().max().to_string().len();
 		let now = text::now_ms();
 
 		// 先排好所有行，记下每个可选行在第几行
 		let mut out: Vec<(Line<'static>, Option<usize>)> = Vec::new();
 		let mut index = 0;
-		for g in STATUS_ORDER {
+		for g in order {
 			let all = groups.get(g);
 			if all.is_empty() {
 				continue;
@@ -1458,7 +1510,7 @@ impl App {
 			if !out.is_empty() {
 				out.push((Line::from(" "), None));
 			}
-			let foldable = all.len() > RECENT;
+			let foldable = g != Status::Pinned && all.len() > RECENT;
 			let open = self.view.expanded.contains(&g);
 			// 分组标题，写法和状态数量一样：“ 3 待确认”。缩进到图标那一列，数字右对齐，各组的状态名上下对齐
 			let mut header = vec![
@@ -1477,11 +1529,14 @@ impl App {
 				let lines = match &list[index] {
 					Item::Fold { open, hidden, .. } => vec![Self::fold_line(*open, *hidden, selected)],
 					Item::Session(s, _) if let Some(input) = self.editing(s) => {
-						let prefix = vec![span("❯ ", red()), span(format!("{}  ", info(g).icon), status_style(g))];
+						let st = groups.status_of(s, g);
+						let prefix = vec![span("❯ ", red()), span(format!("{}  ", info(st).icon), status_style(st))];
 						edit_lines(input, prefix, inner)
 					}
 					Item::Session(s, _) => {
-						let dimmed = g == Status::Confirmed;
+						// 钉住的任务显示它实际状态的图标
+						let st = groups.status_of(s, g);
+						let dimmed = st == Status::Confirmed;
 						let mut name_style = Style::default();
 						if selected {
 							name_style = red().add_modifier(Modifier::BOLD);
@@ -1490,14 +1545,14 @@ impl App {
 						}
 						let mut row = vec![
 							span(if selected { "❯ " } else { "  " }, red()),
-							span(format!("{}  ", info(g).icon), status_style(g)),
+							span(format!("{}  ", info(st).icon), status_style(st)),
 							span(fit(&s.display_name(), name_width), name_style),
 						];
 						if tag_width > 0 {
-							let tag = if g == Status::Failed { fail_tag(s) } else { "" };
+							let tag = if st == Status::Failed { fail_tag(s) } else { "" };
 							row.push(span(
 								fit(tag, tag_width),
-								if g == Status::Failed {
+								if st == Status::Failed {
 									red().add_modifier(Modifier::DIM)
 								} else {
 									dim()
@@ -1583,10 +1638,7 @@ impl App {
 		lines.push(Line::from(span("─".repeat(columns.saturating_sub(5).max(10)), dim())));
 		lines.push(Line::default());
 
-		let list = items(groups, &[tab], &self.view.expanded);
-		if list.is_empty() {
-			lines.push(Line::from(span(format!("没有{}的任务", info(tab).label), dim())));
-		}
+		let list = items(groups, &visible_groups(Layout::Tabs, tab), &self.view.expanded);
 		let visible = (rows.saturating_sub(10) / 3).max(1);
 		let cursor = self.view.cursor.min(list.len().saturating_sub(1));
 		let start = window_start(cursor, visible, list.len());
@@ -1599,6 +1651,8 @@ impl App {
 			match item {
 				Item::Fold { open, hidden, .. } => lines.push(Self::fold_line(*open, *hidden, selected)),
 				Item::Session(s, g) => {
+					let pinned = *g == Status::Pinned;
+					let g = &groups.status_of(s, *g);
 					let dimmed = *g == Status::Confirmed;
 					let mut style = Style::default();
 					if !dimmed || selected {
@@ -1615,7 +1669,13 @@ impl App {
 						lines.extend(edit_lines(input, prefix, inner));
 					} else {
 						let mut row = prefix;
-						row.push(span(truncate(&s.display_name(), inner.saturating_sub(5)), style));
+						// 钉住的任务在每个标签的最上面，名字前面标一下
+						let name = if pinned {
+							format!("📌 {}", s.display_name())
+						} else {
+							s.display_name()
+						};
+						row.push(span(truncate(&name, inner.saturating_sub(5)), style));
 						lines.push(Line::from(row));
 					}
 					let when = match (g, self.confirmed.get(&s.session_id)) {
@@ -1643,6 +1703,10 @@ impl App {
 				}
 			}
 			lines.push(Line::default());
+		}
+		// 钉住的任务排在前面，这个标签自己没有任务时提示放在它们后面
+		if groups.get(tab).is_empty() {
+			lines.push(Line::from(span(format!("没有{}的任务", info(tab).label), dim())));
 		}
 		let rest = list.len().saturating_sub(start + visible);
 		if rest > 0 {
@@ -1716,7 +1780,7 @@ mod tests {
 			s.session_id += "-w";
 			s
 		}));
-		let groups = group_sessions(&all, "/p", &Confirmed::new());
+		let groups = group_sessions(&all, "/p", &Confirmed::new(), &Pins::new());
 		let list = items(&groups, &STATUS_ORDER, &HashSet::new());
 		// 2 个进行中，5 个待确认，一行折叠
 		assert_eq!(list.len(), 2 + RECENT + 1);
