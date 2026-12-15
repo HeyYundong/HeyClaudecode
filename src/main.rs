@@ -87,6 +87,15 @@ fn leave_screen() {
 	let _ = execute!(io::stdout(), DisableBracketedPaste, Show, LeaveAlternateScreen);
 }
 
+// 清屏，下一次 draw 会整屏重画。
+// 不能用 terminal.clear()：它会向终端查询光标位置，终端 2 秒内没答复
+// （SSH 卡顿、终端刚连上）就报错，整个程序跟着退出。
+// 全屏模式下 resize 同样会清屏并重置缓冲区，但不查询光标
+fn clear(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()> {
+	let size = terminal.size()?;
+	terminal.resize(size.into())
+}
+
 // 从 claude 那里拿回终端：切回备用屏幕并立刻画出来
 fn take_back(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &App) -> io::Result<()> {
 	enable_raw_mode()?;
@@ -97,7 +106,7 @@ fn take_back(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &App) -
 		EnableBracketedPaste,
 		Hide
 	)?;
-	terminal.clear()?;
+	clear(terminal)?;
 	terminal.draw(|f| app.draw(f))?;
 	io::stdout().queue(EndSynchronizedUpdate)?.flush()
 }
@@ -139,7 +148,7 @@ fn run(layout: Layout, projects: Vec<Project>, forwarded: Vec<String>) -> io::Re
 
 	enter_screen()?;
 	let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-	terminal.clear()?;
+	clear(&mut terminal)?;
 	let mut dirty = true;
 	// 交接给 claude attach 时在主屏幕上画过界面，退出时要擦掉
 	let mut painted_main = false;
@@ -173,7 +182,7 @@ fn run(layout: Layout, projects: Vec<Project>, forwarded: Vec<String>) -> io::Re
 				// 这段空档露出的是主屏幕，所以先把当前界面也画到主屏幕上，免得闪回 shell
 				// 切屏、清屏和重画包在一次同步更新里，终端一次显示完，不会闪出空白或 shell
 				queue!(io::stdout(), BeginSynchronizedUpdate, DisableBracketedPaste, LeaveAlternateScreen)?;
-				terminal.clear()?;
+				clear(&mut terminal)?;
 				terminal.draw(|f| app.draw(f))?;
 				execute!(io::stdout(), Show, EndSynchronizedUpdate)?;
 				painted_main = true;
